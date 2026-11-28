@@ -1034,6 +1034,13 @@ export default class NyaHomePlugin extends Plugin {
 	 *  tell a file someone else wrote from one nobody touched, without reading
 	 *  it; see watchDataFile(). */
 	private dataStamp: string | null = null;
+	/** Deferred startup data. Resolving a promise once keeps every view that
+	 *  opens during the same boot on one read instead of racing duplicates. */
+	private planningReady: Promise<void> | null = null;
+	private cacheReady: Promise<void> | null = null;
+	private translationReady: Promise<void> | null = null;
+	private cacheHydrated = false;
+	private startupDeferred = false;
 	/** Last timestamp we read or wrote in the mobile-shared planning file. */
 	private sharedPlanningUpdatedMs = 0;
 	private sharedPlanningSaveStamp = 0;
@@ -1051,7 +1058,6 @@ export default class NyaHomePlugin extends Plugin {
 		this.settings.translation = normalizeTranslationConfig(this.settings.translation);
 		setI18nLang(this.settings.language);
 		setUiLang(this.settings.language);
-		await this.loadSharedPlanningWorkspace();
 		pluginNoticesEnabled = () => this.settings.showNotifications;
 		// baseline is the DISK state, cloned before any migration, so the
 		// migrated keys read as our change and actually persist
@@ -1097,10 +1103,9 @@ export default class NyaHomePlugin extends Plugin {
 			this.queueSave();
 		}
 		this.offerToolbarActions();
-		await this.loadCacheFile();
 		this.mailService = new ImapMailService(this);
 		this.register(() => this.mailService.dispose());
-		await this.initializeTranslation();
+		this.initializeTranslation();
 		this.lingoInstaller = new NyaLingoInstaller(this.app);
 		this.readerInstaller = new NyaReaderInstaller(this.app);
 		this.addCommand({ id: "install-lingo", name: "安装 / 修复 NyaLingo 翻译插件", callback: () => void this.installLingo() });
@@ -1126,7 +1131,6 @@ export default class NyaHomePlugin extends Plugin {
 		this.registerView(VIEW_TYPE_MAIL_IMAP, (leaf) => new ImapMailView(leaf, this));
 		this.registerView(VIEW_TYPE_HOME, (leaf) => new NyaHomeView(leaf, this));
 		this.registerView(VIEW_TYPE_MONEY, (leaf) => new NyaMoneyView(leaf, this));
-		this.i18nObserver = this.settings.language === "zh" ? startI18n() : null;
 		this.ribbonEl = this.addRibbonIcon("home", "Open NyaHome", () => void this.openDefaultView());
 		this.ribbonEl.empty();
 		this.ribbonEl.addClass("nyahome-cat-button");
@@ -1227,7 +1231,9 @@ export default class NyaHomePlugin extends Plugin {
 		this.addSettingTab(new NyaHomeSettingTab(this.app, this));
 		this.watchDataFile();
 		this.registerEvent(this.app.vault.on("modify", (file) => {
-			if (normalizePath(file.path) === this.sharedPlanningPath()) void this.adoptSharedPlanningFile();
+			if (normalizePath(file.path) === this.sharedPlanningPath()) {
+				void this.ensurePlanningLoaded().then(() => this.adoptSharedPlanningFile());
+			}
 		}));
 		this.scheduleAutoRefresh();
 		this.register(() => {
@@ -1235,16 +1241,12 @@ export default class NyaHomePlugin extends Plugin {
 		});
 		this.registerInterval(window.setInterval(() => this.checkReminders(), 30_000));
 		this.app.workspace.onLayoutReady(() => {
-			if (Platform.isMobileApp) {
-				const t = window.setTimeout(() => this.checkReminders(), 15_000);
-				this.register(() => window.clearTimeout(t));
-			} else this.checkReminders();
+			this.deferStartupTask(() => this.checkReminders(), Platform.isMobileApp ? 15_000 : 1_500);
 		});
 		// snoozed mail comes back on its own clock rather than off the mail
 		// refresh, which would recurse: waking a message refreshes the mail
 		this.registerInterval(window.setInterval(() => void this.wakeSnoozes(), 60_000));
 		this.scheduleMailPoll();
-		void this.mailService.warmup();
 		this.register(() => {
 			if (this.mailPollTimer != null) window.clearInterval(this.mailPollTimer);
 		});
@@ -1292,15 +1294,7 @@ export default class NyaHomePlugin extends Plugin {
 		// not been sent yet, so let it go rather than losing it
 		this.register(() => this.flushPendingSends());
 		this.app.workspace.onLayoutReady(() => {
-			if (Platform.isMobileApp) {
-				const t = window.setTimeout(() => void this.wakeSnoozes(), 30_000);
-				this.register(() => window.clearTimeout(t));
-			} else void this.wakeSnoozes();
-		});
-		// know about a running out-of-office from the first paint, so the
-		// banner is there rather than appearing a beat later
-		this.app.workspace.onLayoutReady(() => {
-			for (const a of this.mailAccounts()) void this.loadAutoReply(a.id);
+			this.deferStartupTask(() => this.wakeSnoozes(), Platform.isMobileApp ? 30_000 : 3_000);
 		});
 		this.registerEvent(this.app.metadataCache.on("changed", () => this.queueVaultRefresh()));
 		this.registerEvent(this.app.vault.on("rename", () => this.queueVaultRefresh()));
@@ -1313,9 +1307,80 @@ export default class NyaHomePlugin extends Plugin {
 		// and does not get hijacked just because the setting is on.
 		if (!this.app.workspace.layoutReady) {
 			this.app.workspace.onLayoutReady(() => {
-				if (this.settings.openAtStartup) void this.openDefaultView();
+				if (this.settings.openAtStartup) this.deferStartupTask(() => this.openDefaultView(), 40);
 			});
 		}
+		this.scheduleStartupMaintenance();
+	}
+
+	/** Run work after the first useful frame, without competing with Obsidian's
+	 *  own workspace restoration. Timers are plugin-owned so a reload cannot
+	 *  leave a stale task behind. */
+	private deferStartupTask(task: () => void | Promise<void>, delayMs: number): void {
+		const timer = window.setTimeout(() => {
+			try {
+				void Promise.resolve(task()).catch((error) => {
+					console.warn("NyaHome: deferred startup task failed", error);
+				});
+			} catch (error) {
+				console.warn("NyaHome: deferred startup task failed", error);
+			}
+		}, delayMs);
+		this.register(() => window.clearTimeout(timer));
+	}
+
+	/** Queue the non-critical data reads once layout is available. The promises
+	 *  are started lazily by the first view that actually needs the data, so a
+	 *  restored home page never pays for the calendar or mail caches. */
+	private scheduleStartupMaintenance(): void {
+		if (this.startupDeferred) return;
+		this.startupDeferred = true;
+		this.app.workspace.onLayoutReady(() => {
+			const idle = (task: () => void | Promise<void>) => {
+				const idleWindow = window as Window & {
+					requestIdleCallback?: (cb: () => void, options?: { timeout: number }) => number;
+					cancelIdleCallback?: (id: number) => void;
+				};
+				if (typeof idleWindow.requestIdleCallback === "function") {
+					const id = idleWindow.requestIdleCallback(() => void task(), { timeout: 1500 });
+					this.register(() => idleWindow.cancelIdleCallback?.(id));
+				} else {
+					this.deferStartupTask(task, 350);
+				}
+			};
+			idle(() => this.ensurePlanningLoaded());
+			idle(() => this.ensureCacheLoaded());
+			idle(() => this.ensureTranslationReady());
+			idle(() => {
+				if (this.settings.language === "zh" && !this.i18nObserver) this.i18nObserver = startI18n();
+			});
+		});
+	}
+
+	ensurePlanningLoaded(): Promise<void> {
+		if (!this.planningReady) this.planningReady = this.loadSharedPlanningWorkspace();
+		return this.planningReady;
+	}
+
+	ensureCacheLoaded(): Promise<void> {
+		if (!this.cacheReady) this.cacheReady = this.loadCacheFile();
+		return this.cacheReady;
+	}
+
+	ensureTranslationReady(): Promise<void> {
+		if (!this.translationReady) {
+			this.translationReady = this.translationManager.initialize().catch((error) => {
+				console.warn("NyaHome translation: startup cache load failed", error);
+			});
+		}
+		return this.translationReady;
+	}
+
+	/** The IMAP view pays for its own server refresh after the cached tree is
+	 *  visible. This only restores lightweight mail metadata and never blocks a
+	 *  home or calendar launch. */
+	prepareMailMetadata(): void {
+		for (const a of this.mailAccounts()) void this.loadAutoReply(a.id);
 	}
 
 	/* ---------------- meeting reminders ---------------- */
@@ -1324,6 +1389,10 @@ export default class NyaHomePlugin extends Plugin {
 	private remindersDay = "";
 
 	private checkReminders() {
+		if (!this.cacheHydrated) {
+			void this.ensureCacheLoaded().then(() => this.checkReminders());
+			return;
+		}
 		const s = this.settings;
 		if (s.reminderMinutes <= 0 || !this.sources().length) return;
 		const today = keyOfDate(new Date());
@@ -1498,7 +1567,7 @@ export default class NyaHomePlugin extends Plugin {
 
 	/** Dependency injection boundary for the translation feature. The module
 	 *  only sees settings, a logger, an event bus, HTTP, and a cache file. */
-	private async initializeTranslation(): Promise<void> {
+	private initializeTranslation(): void {
 		const events = new SimpleTranslationEventBus();
 		this.translationManager = new TranslationManager({
 			// NyaLingo 优先：共享翻译插件未安装/未启用时回退到本地 MTranServer。
@@ -1540,7 +1609,6 @@ export default class NyaHomePlugin extends Plugin {
 				},
 			},
 		});
-		await this.translationManager.initialize();
 		this.translationManager.registerCommands(
 			{ addCommand: (command) => this.addCommand(command) },
 			() => {
@@ -1734,12 +1802,22 @@ export default class NyaHomePlugin extends Plugin {
 				if (Array.isArray(shared.sketches)) this.settings.sketchNotes = shared.sketches.map((note) => ({ ...note }));
 				if (Array.isArray(shared.starredEvents)) this.settings.starredEvents = [...shared.starredEvents];
 				this.sharedPlanningUpdatedMs = Number(shared.updatedMs) || 0;
+				this.alignPlanningBaseline();
 				return;
 			}
 			await this.persistSharedPlanningWorkspace(true);
+			this.alignPlanningBaseline();
 		} catch (error) {
 			console.warn("NyaHome: could not load the shared planning file", error);
 		}
+	}
+
+	/** The initial shared read is disk state, not a local edit. Keep the
+	 *  three-way settings merge from treating it as one. */
+	private alignPlanningBaseline(): void {
+		if (!this.baseline || this.baseline === DEFAULT_SETTINGS) return;
+		this.baseline.sketchNotes = (this.settings.sketchNotes ?? []).map((note) => ({ ...note }));
+		this.baseline.starredEvents = [...(this.settings.starredEvents ?? [])];
 	}
 
 	private sharedPlanningSnapshot(): SharedPlanningWorkspace {
@@ -1830,6 +1908,8 @@ export default class NyaHomePlugin extends Plugin {
 			for (const [k, p] of Object.entries(c.photos ?? {})) this.photoCache.set(k, p);
 		} catch {
 			/* no cache yet, or unreadable: a cold start, exactly as before */
+		} finally {
+			this.cacheHydrated = true;
 		}
 	}
 
@@ -2212,6 +2292,10 @@ export default class NyaHomePlugin extends Plugin {
 	 *  refresh when opened, because polling thirty of them a minute would
 	 *  spend a great deal of somebody's API quota redrawing nothing. */
 	private pollMail() {
+		if (!this.cacheHydrated) {
+			void this.ensureCacheLoaded().then(() => this.pollMail());
+			return;
+		}
 		const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_MAIL);
 		if (!leaves.length) return;
 		this.ensureMail(true);
@@ -7101,6 +7185,7 @@ class MailView extends ItemView {
 	}
 
 	async onOpen() {
+		await this.plugin.ensureCacheLoaded();
 		this.plugin.listeners.add(this.onData);
 		const root = this.contentEl;
 		root.empty();
@@ -12907,6 +12992,7 @@ class ImapMailView extends ItemView {
 	}
 
 	async onOpen() {
+		await this.plugin.ensureCacheLoaded();
 		const root = this.contentEl;
 		root.empty();
 		root.removeClass("nya-root", "nya-mail-root");
@@ -13032,6 +13118,7 @@ class ImapMailView extends ItemView {
 		// Local data first. No server connection, login, or metadata fetch can
 		// delay the first paint; the network runs below and will redraw.
 		this.renderCachedTree();
+		this.plugin.prepareMailMetadata();
 		await this.loadMessages();
 		void this.refreshFolders();
 	}
@@ -14766,6 +14853,7 @@ class PowerCalendarView extends ItemView {
 	}
 
 	async onOpen() {
+		await Promise.all([this.plugin.ensurePlanningLoaded(), this.plugin.ensureCacheLoaded()]);
 		this.plugin.listeners.add(this.onData);
 		const root = this.contentEl;
 		root.empty();

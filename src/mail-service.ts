@@ -74,19 +74,6 @@ export class ImapMailService {
 
 	constructor(private host: ImapHost) {}
 
-	/** Reusable connections are opened eagerly at plugin load, but errors are
-	 *  silent there: the view has its own explicit sync and can surface one. */
-	async warmup() {
-		for (const a of this.host.settings.imapAccounts) {
-			try {
-				await this.client(a);
-				await this.refreshFolderInfos(a);
-			} catch (e) {
-				console.warn(`AmberNyaDesk: IMAP warmup failed for ${imapLabel(a)}.`, e);
-			}
-		}
-	}
-
 	private baseDir(): string {
 		return `${this.host.app.vault.configDir}/plugins/${this.host.manifest.id}/imap-cache`;
 	}

@@ -108,9 +108,13 @@ export function startI18n(): MutationObserver | null {
 	});
 	obs.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["placeholder", "title", "aria-label"] });
 	walk(document.body);
-	// the sweep is the safety net: whatever the observer's timing misses
-	// (detached renders, virtualized lists) still converges within seconds
-	sweepTimer = window.setInterval(() => walk(document.body), 2000);
+	// One late sweep catches detached early renders. A permanent two-second
+	// document walk was measurable background CPU on large vaults, while the
+	// observer already handles every later mutation.
+	sweepTimer = window.setTimeout(() => {
+		sweepTimer = null;
+		walk(document.body);
+	}, 2500);
 	return obs;
 }
 
@@ -118,7 +122,7 @@ let sweepTimer: number | null = null;
 
 export function stopI18n() {
 	if (sweepTimer != null) {
-		window.clearInterval(sweepTimer);
+		window.clearTimeout(sweepTimer);
 		sweepTimer = null;
 	}
 }
